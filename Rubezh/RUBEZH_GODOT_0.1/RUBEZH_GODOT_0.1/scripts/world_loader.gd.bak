@@ -1,0 +1,235 @@
+extends Node3D
+
+const LOCATION_PATH := "res://data/location.json"
+const TERRAIN_STRIDE := 4
+
+@onready var world_root: Node3D = $GeneratedWorld
+@onready var player: CharacterBody3D = $Player
+@onready var status_label: Label = $HUD/Panel/VBox/Status
+
+var location_data: Dictionary = {}
+var terrain_data: Dictionary = {}
+var _kind_materials: Dictionary = {}
+
+func _ready() -> void:
+    status_label.text = "Загрузка старого РУБЕЖА…"
+    location_data = _load_json(LOCATION_PATH)
+    if location_data.is_empty():
+        status_label.text = "ОШИБКА: data/location.json не прочитан"
+        return
+    terrain_data = location_data.get("terrain", {})
+    _build_terrain()
+    _build_water()
+    _build_buildings()
+    _place_player()
+    var buildings: Array = location_data.get("buildings", [])
+    status_label.text = "Импортировано: %d зданий · terrain %dx%d · Godot 0.1" % [
+        buildings.size(),
+        int(terrain_data.get("width", 0)),
+        int(terrain_data.get("height", 0))
+    ]
+
+func _load_json(path: String) -> Dictionary:
+    if not FileAccess.file_exists(path):
+        push_error("Missing JSON: " + path)
+        return {}
+    var file := FileAccess.open(path, FileAccess.READ)
+    if file == null:
+        push_error("Cannot open JSON: " + path)
+        return {}
+    var parsed: Variant = JSON.parse_string(file.get_as_text())
+    if parsed is Dictionary:
+        return parsed
+    push_error("Invalid JSON: " + path)
+    return {}
+
+func _terrain_height(x: float, z: float) -> float:
+    if terrain_data.is_empty():
+        return 0.0
+    var width := int(terrain_data.get("width", 0))
+    var height := int(terrain_data.get("height", 0))
+    var origin: Array = terrain_data.get("origin", [0.0, 0.0])
+    var step_x := float(terrain_data.get("stepX", 1.0))
+    var step_z := float(terrain_data.get("stepZ", 1.0))
+    var samples: Array = terrain_data.get("samples", [])
+    var vertical_offset := float(terrain_data.get("verticalOffset", 0.0))
+    if width < 2 or height < 2 or samples.size() < width * height:
+        return 0.0
+
+    var gx := clamp((x - float(origin[0])) / step_x, 0.0, float(width - 1) - 0.001)
+    var gz := clamp((z - float(origin[1])) / step_z, 0.0, float(height - 1) - 0.001)
+    var ix := int(floor(gx))
+    var iz := int(floor(gz))
+    var fx := gx - float(ix)
+    var fz := gz - float(iz)
+
+    var a := float(samples[iz * width + ix])
+    var b := float(samples[iz * width + min(ix + 1, width - 1)])
+    var c := float(samples[min(iz + 1, height - 1) * width + ix])
+    var d := float(samples[min(iz + 1, height - 1) * width + min(ix + 1, width - 1)])
+    var h0 := lerp(a, b, fx)
+    var h1 := lerp(c, d, fx)
+    return lerp(h0, h1, fz) - vertical_offset
+
+func _build_terrain() -> void:
+    var width := int(terrain_data.get("width", 0))
+    var height := int(terrain_data.get("height", 0))
+    var origin: Array = terrain_data.get("origin", [0.0, 0.0])
+    var step_x := float(terrain_data.get("stepX", 1.0))
+    var step_z := float(terrain_data.get("stepZ", 1.0))
+    if width < 2 or height < 2:
+        return
+
+    var st := SurfaceTool.new()
+    st.begin(Mesh.PRIMITIVE_TRIANGLES)
+    var max_x := width - 1
+    var max_z := height - 1
+    var z := 0
+    while z < max_z:
+        var z2 := min(z + TERRAIN_STRIDE, max_z)
+        var x := 0
+        while x < max_x:
+            var x2 := min(x + TERRAIN_STRIDE, max_x)
+            var p00 := Vector3(float(origin[0]) + x * step_x, 0.0, float(origin[1]) + z * step_z)
+            var p10 := Vector3(float(origin[0]) + x2 * step_x, 0.0, float(origin[1]) + z * step_z)
+            var p01 := Vector3(float(origin[0]) + x * step_x, 0.0, float(origin[1]) + z2 * step_z)
+            var p11 := Vector3(float(origin[0]) + x2 * step_x, 0.0, float(origin[1]) + z2 * step_z)
+            p00.y = _terrain_height(p00.x, p00.z)
+            p10.y = _terrain_height(p10.x, p10.z)
+            p01.y = _terrain_height(p01.x, p01.z)
+            p11.y = _terrain_height(p11.x, p11.z)
+            _add_triangle(st, p00, p01, p10)
+            _add_triangle(st, p10, p01, p11)
+            x += TERRAIN_STRIDE
+        z += TERRAIN_STRIDE
+
+    st.generate_normals()
+    var mesh := st.commit()
+    var terrain_mesh := MeshInstance3D.new()
+    terrain_mesh.name = "Terrain"
+    terrain_mesh.mesh = mesh
+    var material := StandardMaterial3D.new()
+    material.albedo_color = Color(0.27, 0.34, 0.22)
+    material.roughness = 1.0
+    terrain_mesh.material_override = material
+    world_root.add_child(terrain_mesh)
+
+    if mesh != null:
+        var body := StaticBody3D.new()
+        body.name = "TerrainCollision"
+        var shape_node := CollisionShape3D.new()
+        shape_node.shape = mesh.create_trimesh_shape()
+        body.add_child(shape_node)
+        world_root.add_child(body)
+
+func _add_triangle(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3) -> void:
+    st.set_uv(Vector2(a.x * 0.01, a.z * 0.01)); st.add_vertex(a)
+    st.set_uv(Vector2(b.x * 0.01, b.z * 0.01)); st.add_vertex(b)
+    st.set_uv(Vector2(c.x * 0.01, c.z * 0.01)); st.add_vertex(c)
+
+func _build_water() -> void:
+    var reservoir: Dictionary = location_data.get("reservoir", {})
+    var polygon: Array = reservoir.get("polygon", [])
+    if polygon.size() < 3:
+        return
+    var points := PackedVector2Array()
+    for p in polygon:
+        points.append(Vector2(float(p[0]), float(p[1])))
+    var indices := Geometry2D.triangulate_polygon(points)
+    if indices.is_empty():
+        return
+    var water_y := float(reservoir.get("elevation", 53.0)) - float(terrain_data.get("verticalOffset", 53.0)) + 0.15
+    var st := SurfaceTool.new()
+    st.begin(Mesh.PRIMITIVE_TRIANGLES)
+    for idx in indices:
+        var p := points[idx]
+        st.add_vertex(Vector3(p.x, water_y, p.y))
+    var mesh := st.commit()
+    var water := MeshInstance3D.new()
+    water.name = "Reservoir"
+    water.mesh = mesh
+    var mat := StandardMaterial3D.new()
+    mat.albedo_color = Color(0.16, 0.34, 0.42, 0.78)
+    mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+    mat.roughness = 0.55
+    water.material_override = mat
+    world_root.add_child(water)
+
+func _build_buildings() -> void:
+    var buildings: Array = location_data.get("buildings", [])
+    for building_variant in buildings:
+        if not (building_variant is Dictionary):
+            continue
+        var building: Dictionary = building_variant
+        var polygon: Array = building.get("polygon", [])
+        if polygon.size() < 3:
+            continue
+        var h := max(2.5, float(building.get("height", 5.0)))
+        var center: Array = building.get("center", [0.0, 0.0])
+        var base_y := _terrain_height(float(center[0]), float(center[1]))
+        var mesh := _make_building_mesh(polygon, base_y, h)
+        if mesh == null:
+            continue
+        var instance := MeshInstance3D.new()
+        instance.name = str(building.get("name", building.get("id", "Building")))
+        instance.mesh = mesh
+        instance.material_override = _material_for_kind(str(building.get("kind", "building")))
+        world_root.add_child(instance)
+
+        var body := StaticBody3D.new()
+        var collision := CollisionShape3D.new()
+        collision.shape = mesh.create_trimesh_shape()
+        body.add_child(collision)
+        world_root.add_child(body)
+
+func _make_building_mesh(polygon: Array, base_y: float, height: float) -> ArrayMesh:
+    var points := PackedVector2Array()
+    for p in polygon:
+        points.append(Vector2(float(p[0]), float(p[1])))
+    var indices := Geometry2D.triangulate_polygon(points)
+    if indices.is_empty():
+        return null
+
+    var st := SurfaceTool.new()
+    st.begin(Mesh.PRIMITIVE_TRIANGLES)
+    for i in range(0, indices.size(), 3):
+        var a := points[indices[i]]
+        var b := points[indices[i + 1]]
+        var c := points[indices[i + 2]]
+        st.add_vertex(Vector3(a.x, base_y + height, a.y))
+        st.add_vertex(Vector3(c.x, base_y + height, c.y))
+        st.add_vertex(Vector3(b.x, base_y + height, b.y))
+
+    for i in range(points.size()):
+        var j := (i + 1) % points.size()
+        var a := points[i]
+        var b := points[j]
+        var p0 := Vector3(a.x, base_y, a.y)
+        var p1 := Vector3(b.x, base_y, b.y)
+        var p2 := Vector3(b.x, base_y + height, b.y)
+        var p3 := Vector3(a.x, base_y + height, a.y)
+        st.add_vertex(p0); st.add_vertex(p1); st.add_vertex(p2)
+        st.add_vertex(p0); st.add_vertex(p2); st.add_vertex(p3)
+
+    st.generate_normals()
+    return st.commit()
+
+func _material_for_kind(kind: String) -> StandardMaterial3D:
+    if _kind_materials.has(kind):
+        return _kind_materials[kind]
+    var mat := StandardMaterial3D.new()
+    mat.roughness = 0.95
+    match kind:
+        "residential": mat.albedo_color = Color(0.55, 0.52, 0.46)
+        "retail", "market_candidate": mat.albedo_color = Color(0.47, 0.36, 0.28)
+        "school", "kindergarten": mat.albedo_color = Color(0.55, 0.47, 0.32)
+        "balneo", "pool": mat.albedo_color = Color(0.43, 0.52, 0.50)
+        _: mat.albedo_color = Color(0.48, 0.49, 0.44)
+    _kind_materials[kind] = mat
+    return mat
+
+func _place_player() -> void:
+    # Spawn near the settlement centre. Start above the terrain so CharacterBody3D settles safely.
+    var spawn_x := -50.0
+    var spawn_z := -100.0
+    player.global_position = Vector3(spawn_x, _terrain_height(spawn_x, spawn_z) + 3.0, spawn_z)
